@@ -304,7 +304,7 @@ static void matmul_q8(int32_t *out, const int32_t *x, const gbc_q8_tensor_t *w, 
         for (uint16_t j = 0; j < n; j++) {
             int16_t xv = clamp_q12_i16(x[j]);
             int8_t wv = q8_read_i8_selected(data + j, &active_chunk);
-            acc += (int32_t)(wv * xv);
+            acc += (int32_t)wv * xv;
         }
         acc = mul_scale_q16(acc, scale);
         out[i] = acc;
@@ -321,7 +321,7 @@ static int32_t dot_q8_row(const int32_t *x, const gbc_q8_tensor_t *w, uint16_t r
     for (uint16_t j = 0; j < n; j++) {
         int16_t xv = clamp_q12_i16(x[j]);
         int8_t wv = q8_read_i8_selected(data + j, &active_chunk);
-        acc += (int32_t)(wv * xv);
+        acc += (int32_t)wv * xv;
     }
     SWITCH_ROM_MBC5(old_bank);
     return mul_scale_q16(acc, scale);

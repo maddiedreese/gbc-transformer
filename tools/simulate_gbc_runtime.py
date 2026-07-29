@@ -41,6 +41,24 @@ def clamp_i16(v: int) -> int:
     return max(-2147483648, min(2147483647, v))
 
 
+SDCC_INT16 = False
+
+
+def to_i16_trunc(v: int) -> int:
+    v &= 0xFFFF
+    if v >= 0x8000:
+        v -= 0x10000
+    return v
+
+
+def sat_i16(v: int) -> int:
+    if v > 32767:
+        return 32767
+    if v < -32768:
+        return -32768
+    return v
+
+
 def trunc_shift(v: int, bits: int) -> int:
     if v >= 0:
         return v >> bits
@@ -155,7 +173,11 @@ def matmul(x: list[int], w: Tensor, row0: int, n: int, d: int) -> list[int]:
         acc = 0
         for j in range(n):
             q = struct.unpack("b", w.data[base + j : base + j + 1])[0]
-            acc += q * x[j]
+            if SDCC_INT16:
+                xv = sat_i16(x[j])
+                acc += to_i16_trunc(q * xv)
+            else:
+                acc += q * x[j]
         acc = mul_scale_q16(acc, w.scales[row])
         out.append(clamp_i16(acc))
     return out
@@ -166,7 +188,11 @@ def dot_row(x: list[int], w: Tensor, row: int, n: int) -> int:
     acc = 0
     for j in range(n):
         q = struct.unpack("b", w.data[base + j : base + j + 1])[0]
-        acc += q * x[j]
+        if SDCC_INT16:
+            xv = sat_i16(x[j])
+            acc += to_i16_trunc(q * xv)
+        else:
+            acc += q * x[j]
     return mul_scale_q16(acc, w.scales[row])
 
 
@@ -276,7 +302,12 @@ def main() -> int:
     parser.add_argument("q8_model", type=Path)
     parser.add_argument("tokenizer", type=Path)
     parser.add_argument("prompt", nargs="?", default="once upon a time there was a")
+    parser.add_argument("--sdcc-int16", action="store_true",
+                        help="Mimic SDCC's 16-bit int promotion in matmul/dot_row")
     args = parser.parse_args()
+
+    global SDCC_INT16
+    SDCC_INT16 = args.sdcc_int16
 
     tensors = load_q8(args.q8_model)
     vocab, scores, _ = load_tokenizer(args.tokenizer)
