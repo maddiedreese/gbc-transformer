@@ -1,7 +1,6 @@
 # gbc-transformer
 
-<img width="378" height="504" alt="IMG_4019" src="https://github.com/user-attachments/assets/f0fa45be-902f-496c-b78c-23a16ffbb83f" />
-
+<img width="450" alt="TinyStories Q8 running locally on a Game Boy Color" src="assets/gbc-transformer-output.jpg" />
 
 TinyStories-260K running locally on a stock Game Boy Color.
 
@@ -10,8 +9,25 @@ language model on the Game Boy Color CPU. Prompt entry happens on the handheld
 with the D-pad/buttons and an on-screen keyboard. The ROM tokenizes the prompt,
 runs transformer prefill, then autoregressively generates a short continuation.
 
-It is intentionally tiny, slow, and imperfect. The current build proves the
-end-to-end path on hardware; it is not a polished text generator yet.
+It is intentionally tiny and slow, but the current build now produces coherent
+short continuations on real hardware. It is still a proof of concept, not a
+polished text generator.
+
+## Hardware Result
+
+Measured on a stock Game Boy Color with an EZ-FLASH Junior:
+
+- Input prompt: `a`
+- Generated output: `res was a big, farmer. He was very happy`
+- Full displayed text: `Ares was a big, farmer. He was very happy`
+- Runtime progress: `P 1/1`, then `G 15/15`
+- Total transformer forward passes: 16
+- Estimated elapsed time: about 45 minutes
+- Throughput: about 0.0059 tokens/sec, or one token every 2 minutes 49 seconds
+
+The grammar is imperfect, but this is no longer random gibberish: the ROM is
+running local transformer inference and producing a recognizable TinyStories-like
+sentence under severe hardware constraints.
 
 ## What Works
 
@@ -29,8 +45,8 @@ end-to-end path on hardware; it is not a polished text generator yet.
 
 - Extremely slow on real hardware. The C implementation works, but the hot
   matmul loops need SM83 assembly to become demo-friendly.
-- Output quality is rough/gibberish. The GBC path uses heavy quantization and
-  fixed-point approximations.
+- Output quality is limited and sometimes awkward. The GBC path uses heavy
+  quantization and fixed-point approximations.
 - Context is capped at 16 tokens.
 - Greedy decoding only; no top-k or temperature sampling yet.
 - Built for one model shape: TinyStories-260K (`dim=64`, `hidden_dim=172`,
