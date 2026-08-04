@@ -1,4 +1,5 @@
 #include <gb/gb.h>
+#include <gb/cgb.h>
 #include <string.h>
 
 #include "gbc_q8_chunks.h"
@@ -160,6 +161,11 @@ uint8_t gbc_q8_init(gbc_q8_model_t *model) {
     uint32_t offset = 0;
     char name[18];
     memset(model, 0, sizeof(*model));
+    /* This workload is pure CPU + cart-bus: no VRAM/OAM in the hot path. On a
+     * CGB (and only on a CGB, where the cart header sets the CGB flag) KEY1
+     * double-speed mode clocks the core and the cartridge bus at 8.4 MHz.
+     * _cpu is DMG_TYPE/MGB_TYPE on older hardware, so this self-disables. */
+    if (_cpu == CGB_TYPE) cpu_fast();
     ENABLE_RAM_MBC5;
 
     if (gbc_q8_read_u8(0) != 'T' || gbc_q8_read_u8(1) != 'S' || gbc_q8_read_u8(2) != '2') return 0;
