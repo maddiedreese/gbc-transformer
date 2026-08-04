@@ -72,48 +72,62 @@ static uint32_t q8_read_u32_selected(uint32_t offset, uint16_t *active_chunk) {
     return v;
 }
 
-static uint32_t cache_byte_offset(uint8_t layer, uint8_t pos, uint8_t idx, uint8_t is_value) {
-    uint32_t item = ((uint32_t)layer * GBC_Q8_MAX_CONTEXT * KV_DIM) + ((uint32_t)pos * KV_DIM) + idx;
-    uint32_t base = is_value ? ((uint32_t)N_LAYERS * GBC_Q8_MAX_CONTEXT * KV_DIM * 4UL) : 0;
-    return base + (item * 4UL);
+/* KV cache layout in cartridge SRAM (unchanged, just named):
+ *
+ *   keys   [layer][pos][idx] as int32, starting at byte 0
+ *   values [layer][pos][idx] as int32, starting at KV_VALUE_BASE
+ *
+ * The whole cache is 20 KB, so a flat byte offset fits in a uint16 and the
+ * 32-bit address arithmetic the old cache_byte_offset() did was pure waste
+ * on a CPU with no multiply and 8-bit registers. Better still, one layer's
+ * keys (or values) are an aligned 2 KB block, so they can never straddle an
+ * 8 KB SRAM bank boundary: the bank and the in-bank address of a block can
+ * be resolved once per layer instead of once per int32. */
+#define KV_POS_BYTES   ((uint16_t)(KV_DIM * 4))                     /* 128   */
+#define KV_LAYER_BYTES ((uint16_t)(GBC_Q8_MAX_CONTEXT * KV_DIM * 4))/* 2048  */
+#define KV_VALUE_BASE  ((uint16_t)(N_LAYERS * GBC_Q8_MAX_CONTEXT * KV_DIM * 4)) /* 10240 */
+
+/* Which SRAM bank the MBC5 currently has mapped at 0xA000. Every write to
+ * the bank register is a real cartridge access, and the pair that used to
+ * bracket each 4-byte access cost more than the payload it guarded. Nothing
+ * else in the ROM touches SRAM, so the selected bank can just be remembered
+ * and only rewritten when it actually has to change. 0xff means "unknown". */
+static uint8_t s_sram_bank = 0xffU;
+
+static void sram_select_bank(uint8_t bank) {
+    if (bank != s_sram_bank) {
+        SWITCH_RAM_MBC5(bank);
+        s_sram_bank = bank;
+    }
 }
 
-static void sram_write_i32(uint32_t offset, int32_t value) {
-    uint16_t pos = (uint16_t)(offset & 0x1FFFU);
-    SWITCH_RAM_MBC5((uint8_t)(offset >> 13));
-    _SRAM[pos] = (uint8_t)value;
-    _SRAM[pos + 1] = (uint8_t)(value >> 8);
-    _SRAM[pos + 2] = (uint8_t)(value >> 16);
-    _SRAM[pos + 3] = (uint8_t)(value >> 24);
-    SWITCH_RAM_MBC5(0);
+/* Map one layer's key or value block, and return a pointer to its first
+ * byte. Callers walk that pointer; the bank stays valid for the whole block. */
+static uint8_t *kv_block(uint8_t layer, uint8_t is_value) {
+    uint16_t off = (is_value ? KV_VALUE_BASE : 0) + (uint16_t)layer * KV_LAYER_BYTES;
+    sram_select_bank((uint8_t)(off >> 13));
+    return (uint8_t *)_SRAM + (off & 0x1fffU);
 }
 
-static int32_t sram_read_i32(uint32_t offset) {
-    uint16_t pos = (uint16_t)(offset & 0x1FFFU);
-    uint32_t value;
-    SWITCH_RAM_MBC5((uint8_t)(offset >> 13));
-    value = (uint32_t)_SRAM[pos];
-    value |= (uint32_t)_SRAM[pos + 1] << 8;
-    value |= (uint32_t)_SRAM[pos + 2] << 16;
-    value |= (uint32_t)_SRAM[pos + 3] << 24;
-    SWITCH_RAM_MBC5(0);
-    return (int32_t)value;
+static void sram_store_i32(uint8_t *p, int32_t value) {
+    /* SM83 is little-endian and the cache is stored LSB-first, so the same
+     * four bytes can be copied out directly instead of being shifted out of
+     * a 32-bit register one byte at a time. */
+    union { int32_t i; uint8_t b[4]; } u;
+    u.i = value;
+    p[0] = u.b[0];
+    p[1] = u.b[1];
+    p[2] = u.b[2];
+    p[3] = u.b[3];
 }
 
-static void cache_write_key(uint8_t layer, uint8_t pos, uint8_t idx, int32_t value) {
-    sram_write_i32(cache_byte_offset(layer, pos, idx, 0), value);
-}
-
-static void cache_write_value(uint8_t layer, uint8_t pos, uint8_t idx, int32_t value) {
-    sram_write_i32(cache_byte_offset(layer, pos, idx, 1), value);
-}
-
-static int32_t cache_read_key(uint8_t layer, uint8_t pos, uint8_t idx) {
-    return sram_read_i32(cache_byte_offset(layer, pos, idx, 0));
-}
-
-static int32_t cache_read_value(uint8_t layer, uint8_t pos, uint8_t idx) {
-    return sram_read_i32(cache_byte_offset(layer, pos, idx, 1));
+static int32_t sram_load_i32(const uint8_t *p) {
+    union { int32_t i; uint8_t b[4]; } u;
+    u.b[0] = p[0];
+    u.b[1] = p[1];
+    u.b[2] = p[2];
+    u.b[3] = p[3];
+    return u.i;
 }
 
 static uint8_t name_eq(const char *a, const char *b, uint8_t len) {
@@ -358,6 +372,7 @@ static int32_t dot_q8_row(const int32_t *x, const gbc_q8_tensor_t *w, uint16_t r
 
 void gbc_q8_reset(void) {
     ENABLE_RAM_MBC5;
+    s_sram_bank = 0xffU;
 }
 
 uint16_t gbc_q8_forward_argmax(const gbc_q8_model_t *model, uint16_t token, uint8_t pos) {
@@ -396,30 +411,62 @@ uint16_t gbc_q8_forward_argmax(const gbc_q8_model_t *model, uint16_t token, uint
 
         gbc_q8_progress(layer, 3);
         {
+            /* Keys and values live in different SRAM banks, so the old
+             * interleaved store alternated banks 64 times per layer. Two
+             * runs of stores to disjoint addresses: same bytes, two bank
+             * selects instead of sixty-four. */
+            uint8_t *kp = kv_block(layer, 0) + (uint16_t)pos * KV_POS_BYTES;
             for (uint8_t i = 0; i < KV_DIM; i++) {
-                cache_write_key(layer, pos, i, s_k[i]);
-                cache_write_value(layer, pos, i, s_v[i]);
+                sram_store_i32(kp, s_k[i]);
+                kp += 4;
+            }
+            {
+                uint8_t *vp = kv_block(layer, 1) + (uint16_t)pos * KV_POS_BYTES;
+                for (uint8_t i = 0; i < KV_DIM; i++) {
+                    sram_store_i32(vp, s_v[i]);
+                    vp += 4;
+                }
             }
         }
 
         gbc_q8_progress(layer, 4);
-        for (uint8_t h = 0; h < N_HEADS; h++) {
-            uint8_t kvh = h >> 1;
+        {
+            /* The bank holding this layer's keys and the bank holding its
+             * values are both fixed for the whole layer, and the addresses
+             * inside them are a fixed stride apart, so the attention loops
+             * walk pointers instead of rebuilding a 32-bit byte offset and
+             * re-deriving a bank for every single int32 they touch. */
+            uint16_t key_base = (uint16_t)(kv_block(layer, 0) - (uint8_t *)_SRAM);
+            uint8_t key_bank = s_sram_bank;
+            uint16_t val_base = (uint16_t)(kv_block(layer, 1) - (uint8_t *)_SRAM);
+            uint8_t val_bank = s_sram_bank;
             uint8_t limit = pos + 1;
-            for (uint8_t t = 0; t < limit; t++) {
-                int32_t score = 0;
-                for (uint8_t i = 0; i < HEAD_SIZE; i++) {
-                    score += (int32_t)s_q[(uint16_t)h * HEAD_SIZE + i] * cache_read_key(layer, t, (uint8_t)((kvh * HEAD_SIZE) + i));
-                }
-                s_att[t] = (score >> 12) * 1448L >> 12;
-            }
-            softmax_q12(s_att, limit);
-            for (uint8_t i = 0; i < HEAD_SIZE; i++) {
-                int32_t acc = 0;
+            for (uint8_t h = 0; h < N_HEADS; h++) {
+                uint16_t head_off = (uint16_t)(h >> 1) * (HEAD_SIZE * 4);
+                const int32_t *qp = s_q + (uint16_t)h * HEAD_SIZE;
+                sram_select_bank(key_bank);
                 for (uint8_t t = 0; t < limit; t++) {
-                    acc += ((int32_t)s_att[t] * cache_read_value(layer, t, (uint8_t)((kvh * HEAD_SIZE) + i))) >> Q12;
+                    const uint8_t *p = (const uint8_t *)_SRAM + key_base + head_off
+                                     + (uint16_t)t * KV_POS_BYTES;
+                    int32_t score = 0;
+                    for (uint8_t i = 0; i < HEAD_SIZE; i++) {
+                        score += (int32_t)qp[i] * sram_load_i32(p);
+                        p += 4;
+                    }
+                    s_att[t] = (score >> 12) * 1448L >> 12;
                 }
-                s_xb[(uint16_t)h * HEAD_SIZE + i] = acc;
+                softmax_q12(s_att, limit);
+                sram_select_bank(val_bank);
+                for (uint8_t i = 0; i < HEAD_SIZE; i++) {
+                    const uint8_t *p = (const uint8_t *)_SRAM + val_base + head_off
+                                     + (uint16_t)i * 4;
+                    int32_t acc = 0;
+                    for (uint8_t t = 0; t < limit; t++) {
+                        acc += ((int32_t)s_att[t] * sram_load_i32(p)) >> Q12;
+                        p += KV_POS_BYTES;
+                    }
+                    s_xb[(uint16_t)h * HEAD_SIZE + i] = acc;
+                }
             }
         }
 
