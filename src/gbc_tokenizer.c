@@ -1,9 +1,25 @@
+/* Banked out of bank 0.
+ *
+ * Bank 0 holds 15872 usable bytes and the ROM was already using 15802 of them,
+ * so there were 62 bytes spare before this branch. The pointer-walk change in
+ * this PR adds 289 bytes to gbc_q8_runtime, which pushes _CODE/_HOME past
+ * 0x3FFF and into the switchable window at 0x4000. That window is where the
+ * runtime pages the model, so code landing there would be swapped out from
+ * under itself.
+ *
+ * The tokenizer is the natural thing to evict: it runs once, before any
+ * inference, and it performs no ROM bank switching of its own. The runtime
+ * cannot be banked for the opposite reason, since it is the code that issues
+ * the switches.
+ */
+#pragma bank 255
+
 #include <string.h>
 
 #include "gbc_tokenizer.h"
 #include "gbc_vocab.h"
 
-uint8_t gbc_tokenize_prompt(const char *text, uint16_t *tokens, uint8_t max_tokens) {
+uint8_t gbc_tokenize_prompt(const char *text, uint16_t *tokens, uint8_t max_tokens) BANKED {
     uint8_t n_tokens = 0;
     char merge[16];
     char left[8];

@@ -27,12 +27,12 @@ build/gbc_vocab/gbc_vocab.c build/gbc_vocab/gbc_vocab.h: tok512.bin tools/make_g
 build/TINYSTORY.GB: src/gbc_demo.c src/gbc_q8_runtime.c src/gbc_q8_runtime.h src/gbc_vocab_runtime.c src/gbc_tokenizer.c src/gbc_tokenizer.h build/gbc_model/gbc_q8_index.c build/gbc_model/gbc_q8_chunks.h build/gbc_vocab/gbc_vocab.c build/gbc_vocab/gbc_vocab.h | build
 	rm -rf build/gbc_obj
 	mkdir -p build/gbc_obj
-	$(LCC) -msm83:gb -Wl-yt0x1B -Wl-j -Wm-ya4 -Wm-yn"TINYSTORY" -autobank -Wb-ext=.rel -Ibuild/gbc_model -Ibuild/gbc_vocab -c -o build/gbc_obj/main.rel src/gbc_demo.c
-	$(LCC) -msm83:gb -Wl-yt0x1B -Wl-j -Wm-ya4 -Wm-yn"TINYSTORY" -autobank -Wb-ext=.rel -Ibuild/gbc_model -Ibuild/gbc_vocab -c -o build/gbc_obj/gbc_q8_runtime.rel src/gbc_q8_runtime.c
-	$(LCC) -msm83:gb -Wl-yt0x1B -Wl-j -Wm-ya4 -Wm-yn"TINYSTORY" -autobank -Wb-ext=.rel -Ibuild/gbc_model -Ibuild/gbc_vocab -c -o build/gbc_obj/gbc_vocab_runtime.rel src/gbc_vocab_runtime.c
-	$(LCC) -msm83:gb -Wl-yt0x1B -Wl-j -Wm-ya4 -Wm-yn"TINYSTORY" -autobank -Wb-ext=.rel -Ibuild/gbc_model -Ibuild/gbc_vocab -c -o build/gbc_obj/gbc_tokenizer.rel src/gbc_tokenizer.c
-	for f in build/gbc_model/*.c build/gbc_vocab/*.c; do b=$$(basename "$$f" .c); $(LCC) -msm83:gb -Wl-yt0x1B -Wl-j -Wm-ya4 -Wm-yn"TINYSTORY" -autobank -Wb-ext=.rel -Ibuild/gbc_model -Ibuild/gbc_vocab -c -o build/gbc_obj/$$b.rel "$$f"; done
-	$(LCC) -msm83:gb -Wl-yt0x1B -Wl-j -Wm-ya4 -Wm-yn"TINYSTORY" -autobank -Wb-ext=.rel -o $@ build/gbc_obj/*.rel
+	$(LCC) -msm83:gb -Wl-yt0x1B -Wl-j -Wm-yc -Wm-ya4 -Wm-yn"TINYSTORY" -autobank -Wb-ext=.rel -Ibuild/gbc_model -Ibuild/gbc_vocab -c -o build/gbc_obj/main.rel src/gbc_demo.c
+	$(LCC) -msm83:gb -Wl-yt0x1B -Wl-j -Wm-yc -Wm-ya4 -Wm-yn"TINYSTORY" -autobank -Wb-ext=.rel -Ibuild/gbc_model -Ibuild/gbc_vocab -c -o build/gbc_obj/gbc_q8_runtime.rel src/gbc_q8_runtime.c
+	$(LCC) -msm83:gb -Wl-yt0x1B -Wl-j -Wm-yc -Wm-ya4 -Wm-yn"TINYSTORY" -autobank -Wb-ext=.rel -Ibuild/gbc_model -Ibuild/gbc_vocab -c -o build/gbc_obj/gbc_vocab_runtime.rel src/gbc_vocab_runtime.c
+	$(LCC) -msm83:gb -Wl-yt0x1B -Wl-j -Wm-yc -Wm-ya4 -Wm-yn"TINYSTORY" -autobank -Wb-ext=.rel -Ibuild/gbc_model -Ibuild/gbc_vocab -c -o build/gbc_obj/gbc_tokenizer.rel src/gbc_tokenizer.c
+	for f in build/gbc_model/*.c build/gbc_vocab/*.c; do b=$$(basename "$$f" .c); $(LCC) -msm83:gb -Wl-yt0x1B -Wl-j -Wm-yc -Wm-ya4 -Wm-yn"TINYSTORY" -autobank -Wb-ext=.rel -Ibuild/gbc_model -Ibuild/gbc_vocab -c -o build/gbc_obj/$$b.rel "$$f"; done
+	$(LCC) -msm83:gb -Wl-yt0x1B -Wl-j -Wm-yc -Wm-ya4 -Wm-yn"TINYSTORY" -autobank -Wb-ext=.rel -o $@ build/gbc_obj/*.rel
 
 run-fp32: build/tinystories_fp32
 	./build/tinystories_fp32 stories260K.bin tok512.bin "Once upon a time there was a" 32
