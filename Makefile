@@ -24,10 +24,11 @@ build/gbc_model/gbc_q8_index.c build/gbc_model/gbc_q8_chunks.h: build/stories260
 build/gbc_vocab/gbc_vocab.c build/gbc_vocab/gbc_vocab.h: tok512.bin tools/make_gbdk_vocab.py | build
 	python3 tools/make_gbdk_vocab.py tok512.bin build/gbc_vocab
 
-build/TINYSTORY.GB: src/gbc_demo.c src/gbc_q8_runtime.c src/gbc_q8_runtime.h src/gbc_vocab_runtime.c src/gbc_tokenizer.c src/gbc_tokenizer.h build/gbc_model/gbc_q8_index.c build/gbc_model/gbc_q8_chunks.h build/gbc_vocab/gbc_vocab.c build/gbc_vocab/gbc_vocab.h | build
+build/TINYSTORY.GB: src/gbc_demo.c src/gbc_demo_ui.c src/gbc_q8_runtime.c src/gbc_q8_runtime.h src/gbc_vocab_runtime.c src/gbc_tokenizer.c src/gbc_tokenizer.h build/gbc_model/gbc_q8_index.c build/gbc_model/gbc_q8_chunks.h build/gbc_vocab/gbc_vocab.c build/gbc_vocab/gbc_vocab.h | build
 	rm -rf build/gbc_obj
 	mkdir -p build/gbc_obj
 	$(LCC) -msm83:gb -Wl-yt0x1B -Wl-j -Wm-ya4 -Wm-yn"TINYSTORY" -autobank -Wb-ext=.rel -Ibuild/gbc_model -Ibuild/gbc_vocab -c -o build/gbc_obj/main.rel src/gbc_demo.c
+	$(LCC) -msm83:gb -Wl-yt0x1B -Wl-j -Wm-ya4 -Wm-yn"TINYSTORY" -autobank -Wb-ext=.rel -Ibuild/gbc_model -Ibuild/gbc_vocab -c -o build/gbc_obj/gbc_demo_ui.rel src/gbc_demo_ui.c
 	$(LCC) -msm83:gb -Wl-yt0x1B -Wl-j -Wm-ya4 -Wm-yn"TINYSTORY" -autobank -Wb-ext=.rel -Ibuild/gbc_model -Ibuild/gbc_vocab -c -o build/gbc_obj/gbc_q8_runtime.rel src/gbc_q8_runtime.c
 	$(LCC) -msm83:gb -Wl-yt0x1B -Wl-j -Wm-ya4 -Wm-yn"TINYSTORY" -autobank -Wb-ext=.rel -Ibuild/gbc_model -Ibuild/gbc_vocab -c -o build/gbc_obj/gbc_vocab_runtime.rel src/gbc_vocab_runtime.c
 	$(LCC) -msm83:gb -Wl-yt0x1B -Wl-j -Wm-ya4 -Wm-yn"TINYSTORY" -autobank -Wb-ext=.rel -Ibuild/gbc_model -Ibuild/gbc_vocab -c -o build/gbc_obj/gbc_tokenizer.rel src/gbc_tokenizer.c
