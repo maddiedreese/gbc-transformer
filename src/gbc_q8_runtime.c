@@ -25,12 +25,56 @@ static int32_t s_hb[HIDDEN_DIM];
 static int32_t s_hb2[HIDDEN_DIM];
 static int32_t s_att[GBC_Q8_MAX_CONTEXT];
 
+static int32_t shr8_i32(int32_t v) {
+    /* SDCC's sm83 backend expands even a constant long shift into an
+     * eight-pass shift loop. The same value is three byte moves and a sign
+     * fill; sm83 stores longs little-endian. */
+    union { int32_t l; uint8_t b[4]; } u;
+    u.l = v;
+    u.b[0] = u.b[1];
+    u.b[1] = u.b[2];
+    u.b[2] = u.b[3];
+    u.b[3] = (uint8_t)((u.b[3] & 0x80u) ? 0xffu : 0x00u);
+    return u.l;
+}
+
 static int32_t mul_scale_q16(int32_t acc, uint32_t scale) {
+    /* Bit-serial multiply by a Q16 scale.
+     *
+     * The old loop asked for acc >> (16 - bit) with a run-time shift count,
+     * so SDCC built a fresh 32-bit shift loop per iteration -- plus a second
+     * shift loop just to build the 1 << bit probe mask. Arithmetic right
+     * shifts compose exactly ((acc >> 1) >> 1 == acc >> 2 for every
+     * two's-complement acc), so walking t = acc>>1, acc>>2, ... acc>>16 once
+     * produces the identical addends with a single-bit shift per step. Same
+     * values, opposite order, and two's-complement addition is commutative,
+     * so the result is bit-identical.
+     *
+     * The scale is then consumed a byte at a time. An all-zero high byte
+     * means the first eight steps only shift and add nothing, and those
+     * collapse into one byte move. The model's per-row scales are 6-10 bits
+     * for every matmul weight, so that is the usual case. */
     int32_t out = 0;
-    for (uint8_t bit = 0; bit < 16; bit++) {
-        if (scale & ((uint32_t)1 << bit)) {
-            out += acc >> (16 - bit);
-        }
+    int32_t t = acc;
+    uint8_t hi = (uint8_t)((uint16_t)scale >> 8);
+    uint8_t lo = (uint8_t)scale;
+
+    if (hi) {
+        uint8_t n = 8;
+        do {
+            t >>= 1;
+            if (hi & 0x80u) out += t;
+            hi <<= 1;
+        } while (--n);
+    } else {
+        t = shr8_i32(t);
+    }
+    /* Last byte, so stopping as soon as the remaining bits are all zero is
+     * safe -- there is nothing left that needs t shifted further. */
+    while (lo) {
+        t >>= 1;
+        if (lo & 0x80u) out += t;
+        lo <<= 1;
     }
     return out;
 }
@@ -220,6 +264,82 @@ static uint16_t isqrt32(uint32_t x) {
     return (uint16_t)res;
 }
 
+/* The Taylor denominator divides by 6 and by 24. SDCC only has a 32-bit
+ * __divslong for those, and it dominates exp_neg_q12. The dividends are
+ * non-negative and under 2^16 for every argument below ~2.0-2.5 in Q12, so
+ * peel off narrower divides for that case. Exhaustively checked against the
+ * original expression for every input in [-5000, 40000): identical. */
+static int32_t exp_div6(int32_t n) {
+    union { int32_t l; uint16_t w[2]; } u;
+    u.l = n;
+    if (u.w[1] == 0) {
+        if (u.w[0] < 256u) return (int32_t)((uint8_t)u.w[0] / 6u);
+        return (int32_t)(u.w[0] / 6u);
+    }
+    return n / 6;
+}
+
+static int32_t exp_div24(int32_t n) {
+    union { int32_t l; uint16_t w[2]; } u;
+    u.l = n;
+    if (u.w[1] == 0) {
+        if (u.w[0] < 256u) return (int32_t)((uint8_t)u.w[0] / 24u);
+        return (int32_t)(u.w[0] / 24u);
+    }
+    return n / 24;
+}
+
+/* floor(2^24 / d). Both users divide the same constant numerator by a
+ * divisor that normally lands in [4096, 65536), where the quotient is only
+ * 13 bits wide -- so 13 shift-subtract steps settle it instead of the 32
+ * that SDCC's generic __divslong always runs. Anything outside that window
+ * falls back to the library. Verified against 16777216 / d for every d in
+ * [1, 70000] and sampled to 2^31. */
+static uint16_t div_2p24_fast(uint32_t d) {
+    union { uint32_t l; uint16_t w[2]; } u;
+    uint32_t n = 0x01000000UL;
+    uint32_t dd;
+    uint16_t q = 0;
+    uint16_t bit = 0x1000;
+    u.w[0] = 0;
+    u.w[1] = (uint16_t)d;      /* d << 16 without a 16-pass shift loop */
+    dd = u.l >> 4;             /* d << 12 */
+    while (bit) {
+        if (n >= dd) { n -= dd; q |= bit; }
+        dd >>= 1;
+        bit >>= 1;
+    }
+    return q;
+}
+
+/* Same 13-step divide for a general numerator: with n <= 2^24 and
+ * d >= 4096 the quotient still fits in 13 bits. Verified against n / d for
+ * every value sigmoid's second branch can produce. */
+static int32_t div_q13(int32_t n, int32_t d) {
+    if (n >= 0 && n <= 0x01000000L && d >= 4096L && d < 65536L) {
+        union { uint32_t l; uint16_t w[2]; } u;
+        uint32_t nn = (uint32_t)n;
+        uint32_t dd;
+        uint16_t q = 0;
+        uint16_t bit = 0x1000;
+        u.w[0] = 0;
+        u.w[1] = (uint16_t)d;
+        dd = u.l >> 4;
+        while (bit) {
+            if (nn >= dd) { nn -= dd; q |= bit; }
+            dd >>= 1;
+            bit >>= 1;
+        }
+        return (int32_t)q;
+    }
+    return n / d;
+}
+
+static int32_t div_2p24(int32_t d) {
+    if (d >= 4096L && d < 65536L) return (int32_t)div_2p24_fast((uint32_t)d);
+    return ((int32_t)Q12_ONE * Q12_ONE) / d;
+}
+
 static int32_t exp_neg_q12(int32_t x_q12) {
     int32_t x;
     int32_t x2;
@@ -232,19 +352,19 @@ static int32_t exp_neg_q12(int32_t x_q12) {
     x2 = (x * x) >> Q12;
     x3 = (x2 * x) >> Q12;
     x4 = (x3 * x) >> Q12;
-    denom = Q12_ONE + x + (x2 >> 1) + (x3 / 6) + (x4 / 24);
+    denom = Q12_ONE + x + (x2 >> 1) + exp_div6(x3) + exp_div24(x4);
     if (denom <= 0) return 0;
-    return ((int32_t)Q12_ONE * Q12_ONE) / denom;
+    return div_2p24(denom);
 }
 
 static int32_t sigmoid_q12(int32_t x) {
     int32_t e;
     if (x >= 0) {
         e = exp_neg_q12(x);
-        return ((int32_t)Q12_ONE * Q12_ONE) / (Q12_ONE + e);
+        return div_2p24(Q12_ONE + e);
     }
     e = exp_neg_q12(-x);
-    return ((int32_t)Q12_ONE * e) / (Q12_ONE + e);
+    return div_q13((int32_t)Q12_ONE * e, Q12_ONE + e);
 }
 
 static void softmax_q12(int32_t *x, uint8_t size) {
@@ -296,18 +416,47 @@ static void rmsnorm_q12(int32_t *out, const int32_t *x, const gbc_q8_tensor_t *w
 static void matmul_q8(int32_t *out, const int32_t *x, const gbc_q8_tensor_t *w, uint16_t row0, uint16_t n, uint16_t d) {
     uint8_t old_bank = CURRENT_BANK;
     uint16_t active_chunk = 0xffffU;
+    /* row0 + i grows by one each pass, so the row offsets are just running
+     * sums. The SM83 has no multiply instruction, so the two 32-bit products
+     * that were here cost far more than the adds that replace them. */
+    uint32_t data = w->data_offset + (uint32_t)row0 * w->cols;
+    uint32_t scale_off = w->scale_offset + (uint32_t)row0 * 4UL;
     for (uint16_t i = 0; i < d; i++) {
-        uint16_t row = row0 + i;
-        uint32_t data = w->data_offset + (uint32_t)row * w->cols;
-        uint32_t scale = q8_read_u32_selected(w->scale_offset + (uint32_t)row * 4UL, &active_chunk);
+        uint32_t scale = q8_read_u32_selected(scale_off, &active_chunk);
         int32_t acc = 0;
-        for (uint16_t j = 0; j < n; j++) {
-            int16_t xv = clamp_q12_i16(x[j]);
-            int8_t wv = q8_read_i8_selected(data + j, &active_chunk);
-            acc += (int32_t)wv * xv;
+        /* A row is contiguous in the model blob, so the chunk it lives in can
+         * only change when it crosses an 8 KB boundary. Resolve the chunk once
+         * per run and walk a plain pointer instead of recomputing the chunk,
+         * comparing it and re-deriving the position for every single weight. */
+        uint32_t off = data;
+        uint16_t left = n;
+        const int32_t *xp = x;
+        while (left) {
+            uint16_t chunk = q8_chunk_for_offset(off);
+            uint16_t pos = q8_pos_for_offset(off, chunk);
+            uint16_t run = (uint16_t)(0x2000U - pos);
+            uint16_t take;
+            const uint8_t *p;
+            if (chunk != active_chunk) {
+                SWITCH_ROM_MBC5(q8_chunks[chunk].bank);
+                active_chunk = chunk;
+            }
+            if (run > left) run = left;
+            p = q8_chunks[chunk].ptr + pos;
+            take = run;
+            /* Post-increment pointers: SM83 has no indexed addressing mode, so
+             * walking beats recomputing base + index on every element. */
+            do {
+                int16_t xv = clamp_q12_i16(*xp++);
+                acc += (int32_t)(int8_t)(*p++) * xv;
+            } while (--take);
+            off += run;
+            left -= run;
         }
         acc = mul_scale_q16(acc, scale);
         out[i] = acc;
+        data += w->cols;
+        scale_off += 4UL;
     }
     SWITCH_ROM_MBC5(old_bank);
 }
