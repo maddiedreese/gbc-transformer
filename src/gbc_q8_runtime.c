@@ -3,6 +3,8 @@
 
 #include "gbc_q8_chunks.h"
 #include "gbc_q8_runtime.h"
+#include "mac_asm.h"
+#include "mac_asm_impl.h"
 
 #define Q12 12
 #define Q12_ONE 4096
@@ -293,36 +295,83 @@ static void rmsnorm_q12(int32_t *out, const int32_t *x, const gbc_q8_tensor_t *w
     }
 }
 
+static uint8_t s_xq[HIDDEN_DIM * 2];
+
+/* Widen the 24-bit little-endian accumulator mac_run() maintains. */
+static int32_t sx24(const uint8_t *b) {
+    int32_t v = (int32_t)b[0] | ((int32_t)b[1] << 8) | ((int32_t)b[2] << 16);
+    if (b[2] & 0x80) v -= 0x1000000L;
+    return v;
+}
+
+/* Clamp the activations to int16 once and split each one into the unsigned
+ * low byte and the 128-biased high byte that mac_run() consumes. The same
+ * activations feed every output row, so this runs once per matmul instead of
+ * once per (row, column) pair. */
+static void prep_xq(const int32_t *x, uint16_t n) {
+    uint8_t *xd = s_xq;
+    uint16_t j = n;
+    do {
+        int16_t v = clamp_q12_i16(*x++);
+        *xd++ = (uint8_t)v;
+        *xd++ = (uint8_t)((uint8_t)(v >> 8) ^ 0x80);
+    } while (--j);
+}
+
+/* Dot one weight row against the prepared activations, unscaled.
+ *
+ * A row is contiguous in the model blob, so the chunk it lives in can only
+ * change when it crosses an 8 KB boundary. Resolve the chunk once per run and
+ * hand mac_run() a plain pointer, instead of recomputing the chunk, comparing
+ * it and re-deriving the position for every single weight byte. */
+static int32_t mac_row(uint32_t off, uint16_t n, uint16_t *active_chunk) {
+    uint16_t left = n;
+    mac_p1[0] = 0; mac_p1[1] = 0; mac_p1[2] = 0;
+    mac_p2[0] = 0; mac_p2[1] = 0; mac_p2[2] = 0;
+    mac_w = 0;
+    mac_xp = s_xq;
+    while (left) {
+        uint16_t chunk = q8_chunk_for_offset(off);
+        uint16_t pos = q8_pos_for_offset(off, chunk);
+        uint16_t run = (uint16_t)(0x2000U - pos);
+        if (chunk != *active_chunk) {
+            SWITCH_ROM_MBC5(q8_chunks[chunk].bank);
+            *active_chunk = chunk;
+        }
+        if (run > left) run = left;
+        mac_wp = q8_chunks[chunk].ptr + pos;
+        mac_count = (uint8_t)run;   /* run <= left <= n <= HIDDEN_DIM */
+        mac_run();
+        off += run;
+        left -= run;
+    }
+    return sx24(mac_p1) + ((sx24(mac_p2) - ((int32_t)mac_w << 7)) << 8);
+}
+
 static void matmul_q8(int32_t *out, const int32_t *x, const gbc_q8_tensor_t *w, uint16_t row0, uint16_t n, uint16_t d) {
     uint8_t old_bank = CURRENT_BANK;
     uint16_t active_chunk = 0xffffU;
+    prep_xq(x, n);
+    /* row0 + i grows by one each pass, so the row offsets are just running
+     * sums. The SM83 has no multiply instruction, so the two 32-bit products
+     * that were here cost far more than the adds that replace them. */
+    uint32_t data = w->data_offset + (uint32_t)row0 * w->cols;
+    uint32_t scale_off = w->scale_offset + (uint32_t)row0 * 4UL;
     for (uint16_t i = 0; i < d; i++) {
-        uint16_t row = row0 + i;
-        uint32_t data = w->data_offset + (uint32_t)row * w->cols;
-        uint32_t scale = q8_read_u32_selected(w->scale_offset + (uint32_t)row * 4UL, &active_chunk);
-        int32_t acc = 0;
-        for (uint16_t j = 0; j < n; j++) {
-            int16_t xv = clamp_q12_i16(x[j]);
-            int8_t wv = q8_read_i8_selected(data + j, &active_chunk);
-            acc += (int32_t)wv * xv;
-        }
-        acc = mul_scale_q16(acc, scale);
-        out[i] = acc;
+        uint32_t scale = q8_read_u32_selected(scale_off, &active_chunk);
+        out[i] = mul_scale_q16(mac_row(data, n, &active_chunk), scale);
+        data += w->cols;
+        scale_off += 4UL;
     }
     SWITCH_ROM_MBC5(old_bank);
 }
 
-static int32_t dot_q8_row(const int32_t *x, const gbc_q8_tensor_t *w, uint16_t row, uint16_t n) {
-    uint32_t data = w->data_offset + (uint32_t)row * w->cols;
+/* Score one vocabulary row against activations already staged by prep_xq. */
+static int32_t dot_q8_row(const gbc_q8_tensor_t *w, uint16_t row, uint16_t n) {
     uint8_t old_bank = CURRENT_BANK;
     uint16_t active_chunk = 0xffffU;
     uint32_t scale = q8_read_u32_selected(w->scale_offset + (uint32_t)row * 4UL, &active_chunk);
-    int32_t acc = 0;
-    for (uint16_t j = 0; j < n; j++) {
-        int16_t xv = clamp_q12_i16(x[j]);
-        int8_t wv = q8_read_i8_selected(data + j, &active_chunk);
-        acc += (int32_t)wv * xv;
-    }
+    int32_t acc = mac_row(w->data_offset + (uint32_t)row * w->cols, n, &active_chunk);
     SWITCH_ROM_MBC5(old_bank);
     return mul_scale_q16(acc, scale);
 }
@@ -414,9 +463,12 @@ uint16_t gbc_q8_forward_argmax(const gbc_q8_model_t *model, uint16_t token, uint
     gbc_q8_progress(N_LAYERS, 0);
     rmsnorm_q12(s_x, s_x, &model->rms_final_weight, 0, DIM);
 
-    best_score = dot_q8_row(s_x, &model->tok_embeddings, 0, DIM);
+    /* Every vocabulary row is scored against the same activations, so stage
+     * them once rather than re-clamping them 512 times. */
+    prep_xq(s_x, DIM);
+    best_score = dot_q8_row(&model->tok_embeddings, 0, DIM);
     for (uint16_t tok = 1; tok < VOCAB_SIZE; tok++) {
-        int32_t score = dot_q8_row(s_x, &model->tok_embeddings, tok, DIM);
+        int32_t score = dot_q8_row(&model->tok_embeddings, tok, DIM);
         if (score > best_score) {
             best_score = score;
             best = tok;
