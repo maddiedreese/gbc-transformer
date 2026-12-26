@@ -296,18 +296,47 @@ static void rmsnorm_q12(int32_t *out, const int32_t *x, const gbc_q8_tensor_t *w
 static void matmul_q8(int32_t *out, const int32_t *x, const gbc_q8_tensor_t *w, uint16_t row0, uint16_t n, uint16_t d) {
     uint8_t old_bank = CURRENT_BANK;
     uint16_t active_chunk = 0xffffU;
+    /* row0 + i grows by one each pass, so the row offsets are just running
+     * sums. The SM83 has no multiply instruction, so the two 32-bit products
+     * that were here cost far more than the adds that replace them. */
+    uint32_t data = w->data_offset + (uint32_t)row0 * w->cols;
+    uint32_t scale_off = w->scale_offset + (uint32_t)row0 * 4UL;
     for (uint16_t i = 0; i < d; i++) {
-        uint16_t row = row0 + i;
-        uint32_t data = w->data_offset + (uint32_t)row * w->cols;
-        uint32_t scale = q8_read_u32_selected(w->scale_offset + (uint32_t)row * 4UL, &active_chunk);
+        uint32_t scale = q8_read_u32_selected(scale_off, &active_chunk);
         int32_t acc = 0;
-        for (uint16_t j = 0; j < n; j++) {
-            int16_t xv = clamp_q12_i16(x[j]);
-            int8_t wv = q8_read_i8_selected(data + j, &active_chunk);
-            acc += (int32_t)wv * xv;
+        /* A row is contiguous in the model blob, so the chunk it lives in can
+         * only change when it crosses an 8 KB boundary. Resolve the chunk once
+         * per run and walk a plain pointer instead of recomputing the chunk,
+         * comparing it and re-deriving the position for every single weight. */
+        uint32_t off = data;
+        uint16_t left = n;
+        const int32_t *xp = x;
+        while (left) {
+            uint16_t chunk = q8_chunk_for_offset(off);
+            uint16_t pos = q8_pos_for_offset(off, chunk);
+            uint16_t run = (uint16_t)(0x2000U - pos);
+            uint16_t take;
+            const uint8_t *p;
+            if (chunk != active_chunk) {
+                SWITCH_ROM_MBC5(q8_chunks[chunk].bank);
+                active_chunk = chunk;
+            }
+            if (run > left) run = left;
+            p = q8_chunks[chunk].ptr + pos;
+            take = run;
+            /* Post-increment pointers: SM83 has no indexed addressing mode, so
+             * walking beats recomputing base + index on every element. */
+            do {
+                int16_t xv = clamp_q12_i16(*xp++);
+                acc += (int32_t)(int8_t)(*p++) * xv;
+            } while (--take);
+            off += run;
+            left -= run;
         }
         acc = mul_scale_q16(acc, scale);
         out[i] = acc;
+        data += w->cols;
+        scale_off += 4UL;
     }
     SWITCH_ROM_MBC5(old_bank);
 }
